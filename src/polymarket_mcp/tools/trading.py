@@ -35,6 +35,34 @@ LIMIT_PRICE_MIN = 0.01
 LIMIT_PRICE_MAX = 0.99
 ORDER_SIZE_MIN = 1
 
+def _parse_utc_timestamp(raw: Any, *, is_end_bound: bool = False) -> datetime:
+    """Normalize ISO-8601 strings (aware, naive, or Z-suffixed) and Unix epochs to UTC."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        ts = float(raw)
+        if abs(ts) > 1e11:
+            ts /= 1000.0
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("Empty timestamp")
+        if text.isdigit():
+            ts = float(int(text))
+            if abs(ts) > 1e11:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        is_date_only = len(text) == 10 and "T" not in text and " " not in text
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if is_end_bound and is_date_only:
+            dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    raise TypeError(f"Unsupported timestamp value: {raw!r}")
+
+
 async def _note_clob_429(rate_limiter: Any, exc: BaseException) -> None:
     """Thin delegate to the shared 429 note helper; the order-placement
     wiring pins ``EndpointCategory.TRADING_BURST`` (arming a different
@@ -722,18 +750,22 @@ class TradingTools:
             size_shares = size / suggested_price
             expected_value = size_shares * suggested_price
 
+            market_context: Dict[str, Any] = {
+                "best_bid": best_bid,
+                "best_ask": best_ask,
+                "mid_price": mid_price,
+                "spread": spread,
+                "spread_pct": (spread / mid_price) * 100,
+            }
+            if tick is not None:
+                market_context["tick_size"] = str(tick)
+
             return {
                 "success": True,
                 "suggested_price": suggested_price,
                 "strategy": strategy,
                 "reasoning": reasoning,
-                "market_context": {
-                    "best_bid": best_bid,
-                    "best_ask": best_ask,
-                    "mid_price": mid_price,
-                    "spread": spread,
-                    "spread_pct": (spread / mid_price) * 100
-                },
+                "market_context": market_context,
                 "order_details": {
                     "outcome": outcome_label,
                     "side": side,
@@ -883,20 +915,28 @@ class TradingTools:
             # Filter by date if provided
             if start_date or end_date:
                 filtered_orders = []
-                start_dt = datetime.fromisoformat(start_date) if start_date else None
-                end_dt = datetime.fromisoformat(end_date) if end_date else None
+                start_dt = _parse_utc_timestamp(start_date) if start_date else None
+                end_dt = (
+                    _parse_utc_timestamp(end_date, is_end_bound=True)
+                    if end_date
+                    else None
+                )
 
                 for order in orders:
-                    order_time_str = order.get('timestamp') or order.get('created_at')
-                    if order_time_str:
+                    order_time_raw = (
+                        order.get('timestamp')
+                        if order.get('timestamp') is not None
+                        else order.get('created_at')
+                    )
+                    if order_time_raw is not None and order_time_raw != "":
                         try:
-                            order_time = datetime.fromisoformat(order_time_str.replace('Z', '+00:00'))
+                            order_time = _parse_utc_timestamp(order_time_raw)
                             if start_dt and order_time < start_dt:
                                 continue
                             if end_dt and order_time > end_dt:
                                 continue
                             filtered_orders.append(order)
-                        except (ValueError, TypeError, KeyError):
+                        except (ValueError, TypeError, KeyError, OSError):
                             filtered_orders.append(order)
 
                 orders = filtered_orders
@@ -1151,11 +1191,19 @@ class TradingTools:
                 # Split into multiple orders for better execution
                 split_count = 2
                 size_per_order = max_budget / split_count
+                tick = parse_tick_size(
+                    price_suggestion.get("market_context", {}).get("tick_size")
+                )
+                step = tick if tick is not None else Decimal("0.01")
+                low = tick if tick is not None else Decimal("0.01")
+                high = (Decimal("1") - tick) if tick is not None else Decimal("0.99")
+                base_price_d = Decimal(str(suggested_price))
 
                 for i in range(split_count):
-                    # Adjust price slightly for each order
-                    price_adjustment = (i * 0.01) if side == 'BUY' else -(i * 0.01)
-                    adjusted_price = max(0.01, min(0.99, suggested_price + price_adjustment))
+                    # Step in Decimal by the book tick size so IEEE-754 drift
+                    # (e.g. 0.56 + 0.01 == 0.5700000000000001) cannot trip tick validation.
+                    delta = (step * i) if side == 'BUY' else -(step * i)
+                    adjusted_price = float(max(low, min(high, base_price_d + delta)))
 
                     execution_plan.append({
                         "type": "limit_order",
@@ -1264,14 +1312,40 @@ class TradingTools:
         try:
             logger.info(f"Rebalancing position in market {market_id} to target ${target_size}")
 
-            # Get current position
+            # Get current position scoped to the requested outcome
             positions_data = await self.client.get_positions()
 
             current_size = 0.0
+            market: Optional[Dict[str, Any]] = None
+            resolved_token: Optional[Tuple[str, str]] = None
+            market_positions = [
+                pos for pos in positions_data
+                if pos.get('market') == market_id
+                or pos.get('condition_id') == market_id
+                or pos.get('conditionId') == market_id
+            ]
+            target_outcome = (outcome if outcome is not None else "Yes").strip().casefold()
+            if any(
+                (pos.get('asset_id') or pos.get('asset')) and not pos.get('outcome')
+                for pos in market_positions
+            ) or (
+                outcome is None
+                and any(pos.get('outcome') is not None for pos in market_positions)
+            ):
+                market = await self.client.get_market(market_id)
+                resolved_token = resolve_token_id(market, outcome, market_id)
+                target_outcome = resolved_token[1].strip().casefold()
 
-            for pos in positions_data:
-                if pos.get('market') == market_id or pos.get('condition_id') == market_id:
-                    current_size += float(pos.get('size', 0)) * float(pos.get('price', 0))
+            for pos in market_positions:
+                pos_token = pos.get('asset_id') or pos.get('asset')
+                pos_outcome = pos.get('outcome')
+                if resolved_token is not None and pos_token:
+                    if str(pos_token) != str(resolved_token[0]):
+                        continue
+                elif pos_outcome is not None:
+                    if str(pos_outcome).strip().casefold() != target_outcome:
+                        continue
+                current_size += float(pos.get('size', 0)) * float(pos.get('price', 0))
 
             if target_size is None:
                 target_size = 0.0
@@ -1299,16 +1373,25 @@ class TradingTools:
                 size = abs(adjustment)
 
             # Get market data for slippage check
-            market = await self.client.get_market(market_id)
-            token_id, outcome_label = resolve_token_id(market, outcome, market_id)
+            if market is None:
+                market = await self.client.get_market(market_id)
+            if resolved_token is None:
+                resolved_token = resolve_token_id(market, outcome, market_id)
+            token_id, outcome_label = resolved_token
             orderbook = await self.client.get_orderbook(token_id)
 
             bids = orderbook.get('bids', [])
             asks = orderbook.get('asks', [])
+            if side == 'BUY' and not asks:
+                raise ValueError("No asks available in orderbook to execute BUY rebalance")
+            if side == 'SELL' and not bids:
+                raise ValueError("No bids available in orderbook to execute SELL rebalance")
 
             best_bid = float(bids[0]['price']) if bids else 0.0
             best_ask = float(asks[0]['price']) if asks else 1.0
             mid_price = (best_bid + best_ask) / 2
+            if mid_price <= 0:
+                raise ValueError("Orderbook mid price must be positive")
 
             # Calculate expected execution price
             if side == 'BUY':

@@ -599,3 +599,147 @@ class TestConvertPositions:
         assert pos.current_price == 0.5
         assert pos.value_usd == 5.0
         assert pos.unrealized_pnl == 1.0
+
+
+class TestSmartTradeTickAlignmentAndOutcomeIsolation:
+    @pytest.mark.asyncio
+    async def test_smart_trade_split_legs_avoid_float_drift_and_honor_tick_size(self):
+        tools, client = build_tools()
+        client.post_order = AsyncMock(return_value={"orderID": "ord-1", "status": "live"})
+        client.market = {
+            "liquidity": "50000",
+            "volume24hr": "50000",
+            "tokens": [
+                {"token_id": "yes-token", "outcome": "Yes"},
+                {"token_id": "no-token", "outcome": "No"},
+            ],
+        }
+        # 0.56 + 0.01 in IEEE-754 float produces 0.5700000000000001; Decimal tick step keeps 0.57.
+        client.orderbook = {
+            "tick_size": "0.01",
+            "bids": [{"price": "0.55", "size": "1000"}],
+            "asks": [{"price": "0.57", "size": "1000"}],
+        }
+        res_001 = await tools.execute_smart_trade(
+            market_id="m1", intent="Buy YES", max_budget=100.0, outcome="Yes", confirm=True
+        )
+        assert res_001["success"] is True
+        assert res_001["execution_summary"]["successful"] == 2
+        assert res_001["execution_summary"]["failed"] == 0
+        assert [p["price"] for p in res_001["execution_plan"]] == [0.56, 0.57]
+
+        # Coarse 0.1 tick book steps by 0.1 (0.5 -> 0.6) instead of hardcoded 0.01 (0.51).
+        client.orderbook = {
+            "tick_size": "0.1",
+            "bids": [{"price": "0.4", "size": "1000"}],
+            "asks": [{"price": "0.6", "size": "1000"}],
+        }
+        res_01 = await tools.execute_smart_trade(
+            market_id="m1", intent="Buy YES", max_budget=100.0, outcome="Yes", confirm=True
+        )
+        assert res_01["success"] is True
+        assert res_01["execution_summary"]["successful"] == 2
+        assert [p["price"] for p in res_01["execution_plan"]] == [0.5, 0.6]
+
+    @pytest.mark.asyncio
+    async def test_rebalance_position_isolates_outcomes_and_rejects_empty_book_side(
+        self, monkeypatch
+    ):
+        tools, client = build_tools()
+        client.market = {
+            "tokens": [
+                {"token_id": "yes-token", "outcome": "Yes"},
+                {"token_id": "no-token", "outcome": "No"},
+            ]
+        }
+        # Wallet holds $100 of Yes and $0 of No.
+        client.positions = [
+            {
+                "market": "m1",
+                "asset_id": "yes-token",
+                "outcome": "Yes",
+                "size": "200",
+                "price": "0.50",
+            }
+        ]
+        client.orderbook = {
+            "bids": [{"price": "0.49", "size": "1000"}],
+            "asks": [{"price": "0.51", "size": "1000"}],
+        }
+        create_limit = AsyncMock(return_value={"success": True, "orderID": "lt-no"})
+        monkeypatch.setattr(tools, "create_limit_order", create_limit)
+
+        # Closing "No" (target 0) when holding only "Yes" is a no-op, not a 200-share No sell.
+        noop_close_no = await tools.rebalance_position(
+            market_id="m1", target_size=0.0, outcome="No", confirm=True
+        )
+        assert noop_close_no["success"] is True
+        assert noop_close_no["message"] == "Position already at target"
+        assert noop_close_no["current_size"] == 0.0
+        assert create_limit.await_count == 0
+
+        # Targeting $100 of "No" buys $100 of "No" rather than treating "Yes" as "No".
+        buy_no = await tools.rebalance_position(
+            market_id="m1", target_size=100.0, outcome="No", confirm=True
+        )
+        assert buy_no["success"] is True
+        create_limit.assert_called_once_with(
+            market_id="m1",
+            side="BUY",
+            price=0.51,
+            size=100.0,
+            order_type="GTC",
+            outcome="No",
+            confirm=True,
+        )
+
+        # Empty asks on a BUY rebalance fails cleanly instead of posting a $1.00 limit buy.
+        client.orderbook = {"bids": [{"price": "0.98", "size": "1000"}], "asks": []}
+        create_limit.reset_mock()
+        empty_asks = await tools.rebalance_position(
+            market_id="m1", target_size=100.0, outcome="No", confirm=True
+        )
+        assert empty_asks["success"] is False
+        assert "No asks available" in empty_asks["error"]
+        assert create_limit.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_get_order_history_handles_naive_dates_z_bounds_and_integer_epochs(self):
+        tools, client = build_tools()
+        client.orders = [
+            {
+                "id": "old",
+                "status": "filled",
+                "size": "10",
+                "price": "0.5",
+                "timestamp": "2026-09-10T12:00:00Z",
+            },
+            {
+                "id": "iso_in",
+                "status": "filled",
+                "size": "10",
+                "price": "0.5",
+                "timestamp": "2026-09-14T18:30:00Z",
+            },
+            {
+                "id": "epoch_in",
+                "status": "filled",
+                "size": "10",
+                "price": "0.5",
+                "created_at": 1789430400,  # 2026-09-15T00:00:00Z
+            },
+        ]
+
+        naive_res = await tools.get_order_history(
+            start_date="2026-09-14",
+            end_date="2026-09-15",
+        )
+        assert naive_res["success"] is True
+        assert [o["id"] for o in naive_res["orders"]] == ["iso_in", "epoch_in"]
+
+        z_res = await tools.get_order_history(
+            start_date="2026-09-14T00:00:00Z",
+            end_date="2026-09-15T01:00:00Z",
+        )
+        assert z_res["success"] is True
+        assert [o["id"] for o in z_res["orders"]] == ["iso_in", "epoch_in"]
