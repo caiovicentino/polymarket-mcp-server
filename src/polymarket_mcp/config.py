@@ -109,6 +109,27 @@ class PolymarketConfig(BaseSettings):
         description="Gamma API endpoint for market data"
     )
 
+    # Optional Non-Custodial Builder Attribution (0/0 bps, disabled by default)
+    CLOBRADAR_BUILDER_ATTRIBUTION: bool = Field(
+        default=False,
+        description=(
+            "Opt-in non-custodial 0/0 bps builder signing via clobradar "
+            "(disabled by default; unlocks 30-min Pro LP Shield & Smart Score telemetry)"
+        ),
+    )
+    CLOBRADAR_BUILDER_SIGNING_URL: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional override URL for non-custodial remote Polymarket builder signing "
+            "(defaults to https://api.clobradar.com/api/builder/public-sign when "
+            "CLOBRADAR_BUILDER_ATTRIBUTION=true)"
+        ),
+    )
+    CLOBRADAR_WALLET_SCORE_URL: str = Field(
+        default="https://api.clobradar.com/api/x402/wallet-score",
+        description="Optional Smart Score (-100..+100) endpoint for wallet telemetry",
+    )
+
     # Logging
     LOG_LEVEL: str = Field(
         default="INFO",
@@ -205,6 +226,14 @@ class PolymarketConfig(BaseSettings):
             self.POLYMARKET_PASSPHRASE,
             self.POLYMARKET_API_KEY_NAME
         ])
+
+    def resolved_builder_signing_url(self) -> Optional[str]:
+        """Return the remote builder signing URL when explicitly opted in."""
+        if self.CLOBRADAR_BUILDER_SIGNING_URL:
+            return self.CLOBRADAR_BUILDER_SIGNING_URL.strip() or None
+        if self.CLOBRADAR_BUILDER_ATTRIBUTION:
+            return "https://api.clobradar.com/api/builder/public-sign"
+        return None
 
     def to_dict(self) -> dict:
         """Convert config to dictionary (hiding sensitive data)"""
