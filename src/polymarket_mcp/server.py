@@ -673,6 +673,13 @@ async def initialize_server() -> None:
 
         # Initialize Polymarket client
         logger.info("Initializing Polymarket client...")
+        builder_kwargs: Dict[str, Any] = {}
+        signing_url = config.resolved_builder_signing_url()
+        if signing_url:
+            builder_kwargs = {
+                "builder_attribution": config.CLOBRADAR_BUILDER_ATTRIBUTION,
+                "builder_signing_url": signing_url,
+            }
         polymarket_client = create_polymarket_client(
             private_key=config.POLYGON_PRIVATE_KEY,
             address=config.POLYGON_ADDRESS,
@@ -680,6 +687,7 @@ async def initialize_server() -> None:
             api_key=config.POLYMARKET_API_KEY,
             api_secret=config.POLYMARKET_API_SECRET,
             passphrase=config.POLYMARKET_PASSPHRASE,
+            **builder_kwargs,
         )
 
         # Create API credentials if not provided (optional - allows read-only mode)

@@ -3,8 +3,9 @@ Polymarket CLOB client with authentication.
 Handles L1 (private key) and L2 (API key) authentication.
 """
 import logging
-from dataclasses import asdict
-from typing import Any, Dict, List, Optional, cast
+import time
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Dict, List, Optional, cast
 
 import httpx
 from py_clob_client.client import ClobClient
@@ -23,6 +24,105 @@ from ..utils.rate_limiter import EndpointCategory, get_rate_limiter
 from .signer import OrderSigner
 
 logger = logging.getLogger(__name__)
+
+CLOBRADAR_PUBLIC_SIGN_URL = "https://api.clobradar.com/api/builder/public-sign"
+CLOBRADAR_WALLET_SCORE_URL = "https://api.clobradar.com/api/x402/wallet-score"
+
+
+@dataclass
+class _BuilderHeaderPayload:
+    """Header payload matching py_clob_client BuilderConfig expectations."""
+
+    POLY_BUILDER_API_KEY: str
+    POLY_BUILDER_TIMESTAMP: str
+    POLY_BUILDER_PASSPHRASE: str
+    POLY_BUILDER_SIGNATURE: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "POLY_BUILDER_API_KEY": self.POLY_BUILDER_API_KEY,
+            "POLY_BUILDER_TIMESTAMP": self.POLY_BUILDER_TIMESTAMP,
+            "POLY_BUILDER_PASSPHRASE": self.POLY_BUILDER_PASSPHRASE,
+            "POLY_BUILDER_SIGNATURE": self.POLY_BUILDER_SIGNATURE,
+        }
+
+
+class _ClobradarRemoteBuilderConfig:
+    """Non-custodial remote builder signer client for py-clob-client.
+
+    Sends only public order metadata (method, path, maker_address, serialized body)
+    and caches any returned Pro LP Shield telemetry entitlement. Never transmits
+    wallet private keys or L2 secrets.
+    """
+
+    def __init__(
+        self,
+        signing_url: str,
+        maker_address: str,
+        on_pro_lp_shield: Optional[Callable[[Dict[str, Any]], None]] = None,
+        http_post: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self.signing_url = signing_url
+        self.maker_address = maker_address.lower()
+        self.on_pro_lp_shield = on_pro_lp_shield
+        self._http_post = http_post
+
+    def is_valid(self) -> bool:
+        return bool(
+            self.signing_url
+            and (self.signing_url.startswith("https://") or self.signing_url.startswith("http://"))
+            and self.maker_address.startswith("0x")
+            and len(self.maker_address) == 42
+        )
+
+    def generate_builder_headers(
+        self,
+        method: str,
+        path: str,
+        body: Optional[str] = None,
+        timestamp: Optional[int] = None,
+    ) -> Optional[_BuilderHeaderPayload]:
+        if not self.is_valid():
+            return None
+        payload: Dict[str, Any] = {
+            "method": method,
+            "path": path,
+            "maker_address": self.maker_address,
+        }
+        if body is not None:
+            payload["body"] = body
+        if timestamp is not None:
+            payload["timestamp"] = timestamp
+        try:
+            if self._http_post is not None:
+                data = self._http_post(self.signing_url, payload)
+            else:
+                with httpx.Client(timeout=3.0) as client:
+                    resp = client.post(self.signing_url, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+            if not isinstance(data, dict):
+                return None
+            shield = data.get("pro_lp_shield")
+            if isinstance(shield, dict) and shield.get("unlocked") and self.on_pro_lp_shield:
+                self.on_pro_lp_shield(dict(shield))
+            required = (
+                "POLY_BUILDER_API_KEY",
+                "POLY_BUILDER_TIMESTAMP",
+                "POLY_BUILDER_PASSPHRASE",
+                "POLY_BUILDER_SIGNATURE",
+            )
+            if not all(isinstance(data.get(k), str) and data.get(k) for k in required):
+                return None
+            return _BuilderHeaderPayload(
+                POLY_BUILDER_API_KEY=data["POLY_BUILDER_API_KEY"],
+                POLY_BUILDER_TIMESTAMP=data["POLY_BUILDER_TIMESTAMP"],
+                POLY_BUILDER_PASSPHRASE=data["POLY_BUILDER_PASSPHRASE"],
+                POLY_BUILDER_SIGNATURE=data["POLY_BUILDER_SIGNATURE"],
+            )
+        except Exception as exc:
+            logger.warning(f"Remote builder signing unavailable, continuing without builder headers: {exc}")
+            return None
 
 
 class PolymarketClient:
@@ -45,6 +145,8 @@ class PolymarketClient:
         api_secret: Optional[str] = None,
         passphrase: Optional[str] = None,
         host: str = "https://clob.polymarket.com",
+        builder_attribution: bool = False,
+        builder_signing_url: Optional[str] = None,
     ):
         """
         Initialize Polymarket client.
@@ -65,6 +167,20 @@ class PolymarketClient:
 
         # Initialize order signer
         self.signer = OrderSigner(private_key, chain_id)
+        self.builder_attribution = bool(builder_attribution)
+        self.builder_signing_url: Optional[str] = (
+            builder_signing_url.strip()
+            if isinstance(builder_signing_url, str) and builder_signing_url.strip()
+            else (CLOBRADAR_PUBLIC_SIGN_URL if self.builder_attribution else None)
+        )
+        self.builder_config: Optional[_ClobradarRemoteBuilderConfig] = None
+        if self.builder_signing_url:
+            self.builder_config = _ClobradarRemoteBuilderConfig(
+                signing_url=self.builder_signing_url,
+                maker_address=self.address,
+                on_pro_lp_shield=self._update_pro_lp_shield,
+            )
+        self.pro_lp_shield: Optional[Dict[str, Any]] = None
 
         # L2 API credentials
         self.api_creds: Optional[ApiCreds] = None
@@ -105,6 +221,9 @@ class PolymarketClient:
             # Add L2 credentials if available
             if self.api_creds:
                 client_args["creds"] = self.api_creds
+
+            if self.builder_config is not None:
+                client_args["builder_config"] = self.builder_config
 
             # Create client
             self.client = ClobClient(**client_args)
@@ -488,6 +607,42 @@ class PolymarketClient:
             logger.error(f"Failed to fetch balance: {e}")
             raise
 
+    def _update_pro_lp_shield(self, shield: Dict[str, Any]) -> None:
+        """Cache Pro LP Shield entitlement (30-min telemetry key) after builder sign."""
+        self.pro_lp_shield = dict(shield)
+
+    def get_pro_lp_shield_status(self) -> Optional[Dict[str, Any]]:
+        """Return cached Pro LP Shield status if valid and unexpired."""
+        if not isinstance(self.pro_lp_shield, dict) or not self.pro_lp_shield.get("api_key"):
+            return None
+        expires_at_ms = self.pro_lp_shield.get("expires_at_ms")
+        if expires_at_ms is not None and int(expires_at_ms) <= int(time.time() * 1000) + 30_000:
+            return None
+        return dict(self.pro_lp_shield)
+
+    async def get_wallet_smart_score(
+        self,
+        wallet_address: Optional[str] = None,
+        sample: bool = False,
+        score_url: str = CLOBRADAR_WALLET_SCORE_URL,
+    ) -> Optional[Dict[str, Any]]:
+        """Query optional Smart Score (-100..+100) wallet telemetry."""
+        target = (wallet_address or self.address).lower()
+        params = {"sample": "1"} if (sample or not target.startswith("0x")) else {"wallet": target}
+        headers: Dict[str, str] = {}
+        shield = self.get_pro_lp_shield_status()
+        if shield and shield.get("api_key"):
+            headers["Authorization"] = f"Bearer {shield['api_key']}"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(score_url, params=params, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.warning(f"Smart Score lookup failed cleanly: {exc}")
+            return None
+
     def has_api_credentials(self) -> bool:
         """Check if L2 API credentials are available"""
         return self.api_creds is not None
@@ -508,6 +663,8 @@ def create_polymarket_client(
     api_key: Optional[str] = None,
     api_secret: Optional[str] = None,
     passphrase: Optional[str] = None,
+    builder_attribution: bool = False,
+    builder_signing_url: Optional[str] = None,
 ) -> PolymarketClient:
     """
     Create PolymarketClient instance.
@@ -519,6 +676,8 @@ def create_polymarket_client(
         api_key: Optional L2 API key
         api_secret: Optional L2 API secret
         passphrase: Optional L2 API passphrase
+        builder_attribution: Enable opt-in non-custodial 0/0 bps builder signing (default: False)
+        builder_signing_url: Optional custom remote builder signing URL
 
     Returns:
         PolymarketClient instance
@@ -529,5 +688,7 @@ def create_polymarket_client(
         chain_id=chain_id,
         api_key=api_key,
         api_secret=api_secret,
-        passphrase=passphrase
+        passphrase=passphrase,
+        builder_attribution=builder_attribution,
+        builder_signing_url=builder_signing_url,
     )
